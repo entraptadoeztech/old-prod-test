@@ -67,55 +67,6 @@ REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_VERSION = "2-6-0"
 DEFAULT_ASSETS_LOCATION = "https://cdn.prodigygame.com/game/assets/"
 
-ASSET_TYPES = {
-    "atlas",
-    "bitmapFont",
-    "image",
-    "json",
-    "images",
-    "local",
-    "localAtlas",
-    "script",
-    "singleImage",
-    "sprite",
-    "spritesheet",
-    "sfx",
-    "bgm",
-    "audio",
-    "spine",
-    "tileset",
-    "tiledMap",
-    "streamedMap",
-    "tileset-data",
-    "tilesetdata",
-}
-ASSET_FILE_EXTENSIONS = {
-    ".atlas",
-    ".avif",
-    ".bin",
-    ".css",
-    ".fnt",
-    ".gif",
-    ".jpeg",
-    ".jpg",
-    ".js",
-    ".json",
-    ".mp3",
-    ".mp4",
-    ".ogg",
-    ".png",
-    ".svg",
-    ".ttf",
-    ".wav",
-    ".webp",
-    ".webm",
-    ".woff",
-    ".woff2",
-    ".xml",
-}
-ASSET_PATH_PREFIXES = ("audio/", "fonts/", "images/", "v1/")
-
-
 # --------------------------------------------------------------------------- #
 # Minimal JS literal parsing (the table is regular enough for this)
 # --------------------------------------------------------------------------- #
@@ -225,7 +176,14 @@ def _asset_table(text: str) -> tuple[int, int] | None:
         except ValueError:
             continue
         table = text[open_idx : close_idx + 1]
-        score = len(re.findall(r'\btype\s*:\s*["\']', table))
+        score = len(
+            re.findall(
+                r'\b(?:type|assetType|resourceType|kind|url|fullURL|src|path|filename)'
+                r'\s*:\s*["\']',
+                table,
+                flags=re.IGNORECASE,
+            )
+        )
         if score >= (1 if direct else 2):
             candidates.append((score, open_idx, close_idx))
     if not candidates:
@@ -396,7 +354,7 @@ def _runtime_game_data_url(
 
 
 def _data_asset_entries(data: object) -> dict[str, dict]:
-    """Translate item records in game-data.json into loader asset descriptors."""
+    """Extract asset descriptors from game data without assuming its categories."""
     if isinstance(data, list) and len(data) == 1 and isinstance(data[0], str):
         try:
             data = json.loads(data[0])
@@ -406,101 +364,114 @@ def _data_asset_entries(data: object) -> dict[str, dict]:
         raise ValueError("game data JSON must be an object")
 
     entries: dict[str, dict] = {}
-    asset_types = {
-        "atlas",
-        "bitmapFont",
-        "bgm",
-        "singleImage",
-        "sfx",
-        "spine",
-        "sprite",
-        "spritesheet",
-        "streamedMap",
-        "tiledMap",
-        "tileset",
+    location_keys = {
+        "url", "uri", "src", "href", "path", "file", "fullurl",
+        "json", "image", "texture", "xml", "data", "files", "resources",
+        "source", "filepath", "filename",
     }
-    normalized_asset_types = {kind.lower() for kind in asset_types}
-    for category, items in data.items():
-        if not isinstance(items, list):
-            continue
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            item_id = item.get("ID")
-            item_data = item.get("data")
-            metadata = item.get("metadata")
-            if not isinstance(item_data, dict):
-                item_data = {}
-            if not isinstance(metadata, dict):
-                metadata = {}
-            filename = item_data.get("filename") or item.get("filename")
-            assets = metadata.get("assets")
-            default_asset = assets.get("default") if isinstance(assets, dict) else None
-            version = (
-                default_asset.get("v", 1)
-                if isinstance(default_asset, dict)
-                else metadata.get("vIcon", 1)
-                if isinstance(metadata, dict)
-                else 1
+
+    def field(mapping: dict, name: str, default=None):
+        return next(
+            (
+                value
+                for key, value in mapping.items()
+                if str(key).lower() == name.lower()
+            ),
+            default,
+        )
+
+    def descriptors(value: object, prefix: str = ""):
+        if isinstance(value, dict):
+            kind = next(
+                (
+                    field(value, name)
+                    for name in ("type", "assetType", "resourceType", "kind")
+                    if isinstance(field(value, name), str)
+                ),
+                None,
             )
+            if kind or any(str(name).lower() in location_keys for name in value):
+                descriptor = dict(value)
+                if kind:
+                    descriptor.setdefault("type", kind)
+                yield prefix, descriptor
+                return
+            for name, child in value.items():
+                yield from descriptors(child, f"{prefix}-{name}" if prefix else str(name))
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from descriptors(child, f"{prefix}-{index}" if prefix else str(index))
 
-            normalized_category = category.lower()
-            if (
-                normalized_category in normalized_asset_types
-                and item_id is not None
-                and filename
+    def records(value: object, category: str):
+        if isinstance(value, list):
+            for item in value:
+                yield from records(item, category)
+        elif isinstance(value, dict):
+            keys = {str(key).lower() for key in value}
+            if keys.intersection({"id"}) and keys.intersection(
+                {"data", "metadata", "assets", "filename"}
             ):
-                entries[f"{category}-{item_id}"] = {
-                    "type": category,
-                    "filename": str(filename),
-                    "v": str(version),
+                yield category, value
+                return
+            for name, child in value.items():
+                yield from records(child, str(name))
+
+    for category, item in records(data, "assets"):
+        item_id = field(item, "ID")
+        if item_id is None:
+            item_id = field(item, "id")
+        item_data = field(item, "data")
+        metadata = field(item, "metadata")
+        if not isinstance(item_data, dict):
+            item_data = {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        filename = field(item_data, "filename") or field(item, "filename")
+        assets = field(metadata, "assets")
+        asset_descriptors = list(descriptors(assets))
+        default_asset = next(
+            (
+                descriptor
+                for style, descriptor in asset_descriptors
+                if style.lower() == "default"
+            ),
+            None,
+        )
+        version = (
+            field(default_asset, "v", 1)
+            if isinstance(default_asset, dict)
+            else field(metadata, "vIcon", 1)
+        )
+
+        if item_id is not None and filename and Path(str(filename)).suffix:
+            entries[f"{category}-{item_id}"] = {
+                "type": category,
+                "filename": str(filename),
+                "v": str(version),
+            }
+
+        if item_id is not None:
+            for style, descriptor in asset_descriptors:
+                kind = field(descriptor, "type")
+                asset_id = f"{style}-{category}-{item_id}"
+                fields = dict(descriptor)
+                fields.setdefault("type", str(kind or category))
+                fields.setdefault("v", str(field(metadata, "vIcon", version)))
+                if not field(fields, "filename") and filename:
+                    fields["filename"] = str(filename)
+                entries[asset_id] = fields
+                if str(category).lower() in {"boss", "pet", "mount", "outfit"}:
+                    entries[f"{style}-{str(category).lower()}-{item_id}"] = dict(fields)
+                if str(category).lower() == "boss" and style.lower() == "default":
+                    entries[f"boss-{item_id}"] = dict(fields)
+
+        if str(category).lower() in {"outfit", "pet", "mount"} and item_id is not None:
+            icon_version = field(metadata, "vIcon")
+            if icon_version is not None:
+                entries[f"icon-{category}-{item_id}"] = {
+                    "type": "singleImage",
+                    "v": str(icon_version),
                 }
-
-            if isinstance(assets, dict) and item_id is not None:
-                for style, descriptor in assets.items():
-                    if not isinstance(descriptor, dict):
-                        continue
-                    kind = descriptor.get("type")
-                    if not kind:
-                        continue
-                    if kind.lower() not in normalized_asset_types:
-                        continue
-                    asset_id = f"{style}-{category}-{item_id}"
-                    fields = dict(descriptor)
-                    fields.setdefault("type", kind)
-                    descriptor_version = descriptor.get("v")
-                    if descriptor_version is not None:
-                        fields.setdefault("v", str(descriptor_version))
-                    else:
-                        fields.setdefault("v", str(metadata.get("vIcon", version)))
-                    if kind.lower() in {"spine", "atlas", "singleimage", "spritesheet"}:
-                        if descriptor.get("filename"):
-                            fields["filename"] = descriptor["filename"]
-                        elif kind.lower() == "atlas" and descriptor.get("key"):
-                            fields["key"] = descriptor["key"]
-                        elif filename:
-                            fields["filename"] = str(filename)
-                        else:
-                            fields["filename"] = asset_id
-                    entries[asset_id] = fields
-
-                    runtime_prefix = style
-                    if normalized_category in {"boss", "pet", "mount", "outfit"}:
-                        entries[f"{runtime_prefix}-{normalized_category}-{item_id}"] = dict(fields)
-
-                    if normalized_category == "boss" and style == "default":
-                        entries[f"boss-{item_id}"] = dict(fields)
-
-            if (
-                normalized_category in {"outfit", "pet", "mount"}
-                and item_id is not None
-            ):
-                icon_version = metadata.get("vIcon")
-                if icon_version is not None:
-                    entries[f"icon-{category}-{item_id}"] = {
-                        "type": "singleImage",
-                        "v": str(icon_version),
-                    }
 
     return entries
 
@@ -630,6 +601,11 @@ def parse_assets_source(
                 )
             if value is not None:
                 fields[name] = value
+        if not fields.get("type"):
+            for name in ("assetType", "resourceType", "kind"):
+                if fields.get(name):
+                    fields["type"] = fields[name]
+                    break
         if fields:
             entries[asset_id] = fields
 
@@ -652,6 +628,47 @@ def _is_absolute(url: str) -> bool:
     return url.startswith("//") or urlparse(url).scheme in {"http", "https"}
 
 
+def _asset_references(value: object):
+    """Yield explicit file locations nested in an asset descriptor."""
+    location_keys = {
+        "url", "uri", "src", "href", "path", "file", "fullurl",
+        "json", "image", "texture", "xml", "data", "files", "resources",
+        "source", "filepath", "filename",
+    }
+
+    def walk(
+        item: object, explicit: list[str], inferred: list[str], key: str = ""
+    ):
+        if isinstance(item, dict):
+            for child_key, child in item.items():
+                walk(child, explicit, inferred, str(child_key).lower())
+        elif isinstance(item, (list, tuple)):
+            for child in item:
+                walk(child, explicit, inferred, key)
+        elif isinstance(item, str):
+            candidate = item.strip()
+            if not candidate:
+                return
+            suffix = Path(urlparse(candidate).path).suffix
+            is_filename = key == "filename"
+            if (
+                key in location_keys
+                and (not is_filename or suffix)
+            ) or key.endswith("url") or key.endswith(("path", "file", "src")):
+                explicit.append(candidate)
+            elif suffix and "/" in candidate:
+                inferred.append(candidate)
+
+    explicit: list[str] = []
+    inferred: list[str] = []
+    walk(value, explicit, inferred)
+    seen: set[str] = set()
+    for reference in explicit or inferred:
+        if reference not in seen:
+            seen.add(reference)
+            yield reference
+
+
 def build_jobs(
     assets_location: str,
     entries: dict[str, dict],
@@ -661,7 +678,6 @@ def build_jobs(
     jobs: dict[str, dict] = {}
     problems: list[str] = []
     normalized_want_types = {asset_type.lower() for asset_type in want_types}
-    normalized_asset_types = {asset_type.lower() for asset_type in ASSET_TYPES}
     root = (asset_folder or _asset_folder("", entries)).strip("/")
 
     def add(asset_id: str, kind: str, url: str) -> None:
@@ -697,14 +713,12 @@ def build_jobs(
         jobs.setdefault(rel, {"asset": asset_id, "type": kind, "url": full, "path": rel})
 
     for asset_id, fields in entries.items():
-        kind = fields.get("type", "")
+        kind = str(fields.get("type", "")).strip()
         normalized_kind = kind.lower()
         if not kind:
             problems.append(f"{asset_id}: missing asset type")
             continue
         if normalized_kind not in normalized_want_types:
-            if normalized_kind not in normalized_asset_types:
-                problems.append(f"{asset_id}: unknown asset type {kind!r}")
             continue
         base = fields.get("base", "")
         v = fields.get("v", "")
@@ -714,7 +728,14 @@ def build_jobs(
             problems.append(f"{asset_id} ({kind}): empty fullURL")
             continue
         if full_url:
-            add(asset_id, kind, full_url)
+            for reference in _asset_references({"fullURL": full_url}):
+                add(asset_id, kind, reference)
+            continue
+        references = list(_asset_references(fields))
+        if references:
+            for reference in references:
+                url = reference if _is_absolute(reference) else _combine(base, reference)
+                add(asset_id, kind, url)
             continue
 
         if normalized_kind in {"json", "script", "sprite", "spritesheet"}:
@@ -838,9 +859,34 @@ def build_jobs(
             add(asset_id, kind, stem + ".json")
             add(asset_id, kind, stem + ".png")
         else:
-            url = fields.get("url")
-            if url:
-                add(asset_id, kind, _combine(base, url))
+            filename = fields.get("filename") or fields.get("key") or asset_id
+            extension = fields.get("extension") or fields.get("ext")
+            extensions = fields.get("extensions")
+            if not extension and isinstance(extensions, (list, tuple)) and extensions:
+                for extension in extensions:
+                    suffix = str(extension)
+                    suffix = suffix if suffix.startswith(".") else f".{suffix}"
+                    add(
+                        asset_id,
+                        kind,
+                        _combine(base, f"{filename}{suffix}"),
+                    )
+            elif extension:
+                suffix = str(extension)
+                suffix = suffix if suffix.startswith(".") else f".{suffix}"
+                folder = fields.get("folder") or fields.get("directory")
+                if folder:
+                    path = f"{str(folder).strip('/')}/{filename}"
+                else:
+                    type_folder = re.sub(
+                        r"(?<!^)([A-Z])",
+                        lambda match: f"-{match.group(1).lower()}",
+                        kind,
+                    ).lower()
+                    path = f"{root}/{type_folder}/{filename}"
+                if v:
+                    path = f"{path}/{v}/{filename}"
+                add(asset_id, kind, _combine(base, path + suffix))
             else:
                 problems.append(f"{asset_id} ({kind}): unsupported asset type or missing url")
 
@@ -852,7 +898,7 @@ def _literal_asset_entries(src: str) -> dict[str, dict]:
     entries: dict[str, dict] = {}
     reference_re = re.compile(
         r"(?:https?:)?//[^\s\"'()]+|"
-        r"(?:audio|fonts|images|v1)/[^\s\"'()]+",
+        r"(?:[A-Za-z0-9._~%-]+/)+[^\s\"'()]+",
         re.IGNORECASE,
     )
     i = 0
@@ -889,10 +935,10 @@ def _literal_asset_entries(src: str) -> dict[str, dict]:
             except ValueError:
                 continue
             path = parsed.path
-            if Path(path).suffix.lower() not in ASSET_FILE_EXTENSIONS:
+            if not Path(path).suffix:
                 continue
             absolute = parsed.scheme.lower() in {"http", "https"} or bool(parsed.netloc)
-            if not absolute and not path.startswith(ASSET_PATH_PREFIXES):
+            if not absolute and "/" not in path:
                 continue
             entries[f"literal-{len(entries)}"] = {
                 "type": "image",
@@ -1119,7 +1165,7 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--version", default=DEFAULT_VERSION, help=f"game version folder (default: {DEFAULT_VERSION})")
-    ap.add_argument("--js", help="optional local path or URL for game.min.js (default: Daboss7173 1-39-0 URL)")
+    ap.add_argument("--js", help="optional local path or URL for game.min.js (default: configured remote bundle)")
     ap.add_argument("--jobs", type=int, default=8, help="parallel downloads (default: 8)")
     ap.add_argument("--types", help="comma-separated subset, e.g. atlas,json,sfx")
     ap.add_argument(
@@ -1164,10 +1210,6 @@ def main() -> int:
     want_types = version_types
     if args.types:
         want_types = {t.strip() for t in args.types.split(",") if t.strip()}
-        known_types = {kind.lower() for kind in ASSET_TYPES | version_types}
-        unknown = {t for t in want_types if t.lower() not in known_types}
-        if unknown:
-            raise SystemExit(f"error: unknown --types: {', '.join(sorted(unknown))}")
 
     jobs, problems = build_jobs(
         assets_location, entries, want_types, asset_folder=asset_folder
@@ -1225,6 +1267,16 @@ def main() -> int:
             )
     except (RuntimeError, ValueError, requests.RequestException) as exc:
         problems.append(f"could not expand dynamic game assets: {exc}")
+
+    if args.types:
+        available_types = {
+            str(fields["type"]).lower()
+            for fields in entries.values()
+            if fields.get("type")
+        }
+        unknown = {kind for kind in want_types if kind.lower() not in available_types}
+        if unknown:
+            raise SystemExit(f"error: unknown --types: {', '.join(sorted(unknown))}")
 
     literal_entries = _literal_asset_entries(js_source)
     literal_jobs, literal_problems = build_jobs(
