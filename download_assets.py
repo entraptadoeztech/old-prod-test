@@ -1066,7 +1066,7 @@ def download_one(
 # CLI
 # --------------------------------------------------------------------------- #
 
-DEFAULT_GAME_JS_URL = "https://prodigy.entraptadoeztech.nya/oldprodigy/{version}/js/game.min.js"
+DEFAULT_GAME_JS_URL = "https://prodigy.entraptadoeztech.nya.je/oldprodigy/{version}/js/game.min.js"
 
 
 def find_game_js(version: str, explicit: str | None) -> tuple[Path, str, str]:
