@@ -64,7 +64,7 @@ except ImportError:  # pragma: no cover
     sys.exit("error: this script needs 'requests' (pip install requests)")
 
 REPO_ROOT = Path(__file__).resolve().parent
-DEFAULT_VERSION = "1-39-0"
+DEFAULT_VERSION = "2-6-0"
 DEFAULT_ASSETS_LOCATION = "https://cdn.prodigygame.com/game/assets/"
 
 ASSET_TYPES = {
@@ -1067,7 +1067,7 @@ def download_one(
 # --------------------------------------------------------------------------- #
 
 DEFAULT_GAME_JS_URL = (
-    "https://daboss7173.github.io/oldprodigy/1-39-0/js/game.min.js"
+    "https://prodigy.entraptadoeztech.nya.je/oldprodigy/2-6-0/js/game.min.js"
 )
 
 
